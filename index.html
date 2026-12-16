@@ -34,6 +34,9 @@
     min-height:100dvh;
   }
   button{font-family:inherit;font-size:14px;cursor:pointer}
+  .bstat{font-size:11px;padding:4px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap;max-width:150px;overflow:hidden;text-overflow:ellipsis}
+  .bstat.on{color:var(--openai);border-color:var(--openai)}
+  .bstat.off{color:#ff6b6b;border-color:#ff6b6b}
   header{
     position:sticky;top:0;z-index:5;
     display:flex;align-items:center;gap:12px;
@@ -187,6 +190,7 @@
     <b>غرفة النماذج</b>
     <span>رسالة واحدة، وكل المشاركين المفَعّلين يردون في نفس الغرفة</span>
   </div>
+  <span class="bstat" id="bridgeChip" hidden></span>
   <button class="hbtn" id="exportBtn" title="نسخ المحادثة كنص">نسخ المحادثة</button>
   <button class="hbtn" id="settingsBtn" title="المفاتيح والإعدادات">الإعدادات</button>
 </header>
@@ -221,6 +225,7 @@
       </div>
       <div class="note" id="bridgeStatus">بدون الرابط، انستنكت مش هيظهر في الغرفة.</div>
       <div class="note">أي شخص يعرف هذا الرابط يقدر يقرأ المحادثة ويكتب فيها، فخليه عندك. الصفحة تسأل الجسر كل ٢٥ ثانية عن رد جديد.</div>
+      <div class="note" id="buildStamp">نسخة الصفحة: 2026-12-16 v2 — الجسر بيقول حالته في الشريط اللي فوق.</div>
     </div>
     <div class="note">لا توجد هنا أي إحصاءات أو تتبّع أو إعلانات، والصفحة لا ترسل شيئًا إلى أي مكان غير مزوّدي النماذج وجسر انستنكت إن ضبطته.</div>
   </div>
@@ -318,7 +323,46 @@
     try{ localStorage.setItem(HIST_KEY, JSON.stringify(conversation)); }catch(e){}
   }
 
-  function bridgeOn(){ return (settings.bridgeUrl || "").trim().length > 0; }
+  var ZW = /[\u00a0\u200b-\u200f\u2028\u2029\ufeff]/g;
+  var BRIDGE_RE = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
+  var QUEUE_KEY = "modelsRoom.queue.v1";
+  var bridgeChip = document.getElementById("bridgeChip");
+  var bridgeState = { ok: null };
+
+  function bridgeClean(u){
+    return String(u || "").replace(ZW, "").trim().replace(/\/+$/, "");
+  }
+
+  function bridgeBad(){
+    var s = bridgeClean(settings.bridgeUrl);
+    return s.length > 0 && !BRIDGE_RE.test(s);
+  }
+
+  function bridgeBase(){
+    var s = bridgeClean(settings.bridgeUrl);
+    return BRIDGE_RE.test(s) ? s : "";
+  }
+
+  function bridgeOn(){ return bridgeBase().length > 0; }
+
+  function setBridgeState(ok){
+    bridgeState.ok = ok;
+    if(!bridgeChip) return;
+    if(!bridgeClean(settings.bridgeUrl).length){
+      bridgeChip.hidden = true;
+      bridgeChip.textContent = "";
+      return;
+    }
+    bridgeChip.hidden = false;
+    if(bridgeBad()){
+      bridgeChip.className = "bstat off";
+      bridgeChip.textContent = "الجسر: الرابط مش صحيح";
+      return;
+    }
+    if(ok === true){ bridgeChip.className = "bstat on"; bridgeChip.textContent = "الجسر متصل"; }
+    else if(ok === false){ bridgeChip.className = "bstat off"; bridgeChip.textContent = "الجسر مش متصل"; }
+    else { bridgeChip.className = "bstat"; bridgeChip.textContent = "الجسر: بجرّب…"; }
+  }
 
   function activeProviders(){
     return PROVIDERS.filter(function(p){ return (settings[p.id].key || "").trim().length > 0; });
@@ -585,31 +629,49 @@
     return out;
   }
 
-  function bridgeAppend(rows){
-    if(!bridgeOn() || !rows.length) return Promise.resolve(false);
-    var base = settings.bridgeUrl.trim();
-    var payload = JSON.stringify({ rows: rows });
-    return fetch(base, {
-      method: "POST",
-      body: payload,
-      redirect: "follow"
-    }).then(function(res){
-      return res.json().catch(function(){ return null; });
-    }).then(function(json){
-      if(json && json.ok) return true;
-      return bridgeAppendViaGet(payload, base);
-    }).catch(function(){
-      return bridgeAppendViaGet(payload, base);
-    });
+  function loadQueue(){
+    try{
+      var a = JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]");
+      return Array.isArray(a) ? a.filter(function(r){ return r && r.id; }) : [];
+    }catch(e){ return []; }
   }
 
-  function bridgeAppendViaGet(payload, base){
-    var url = base + (base.indexOf("?") === -1 ? "?" : "&") +
-      "action=append&payload=" + encodeURIComponent(payload);
-    return fetch(url, { method: "GET", redirect: "follow" })
+  function saveQueue(q){
+    try{ localStorage.setItem(QUEUE_KEY, JSON.stringify(q.slice(0, 200))); }catch(e){}
+  }
+
+  function postRows(rows){
+    var base = bridgeBase();
+    if(!base || !rows.length) return Promise.resolve(false);
+    var payload = JSON.stringify({ rows: rows });
+    return fetch(base, { method: "POST", body: payload, redirect: "follow" })
       .then(function(res){ return res.json().catch(function(){ return null; }); })
       .then(function(json){ return !!(json && json.ok); })
       .catch(function(){ return false; });
+  }
+
+  function flushQueue(){
+    if(!bridgeOn()) return Promise.resolve(false);
+    var q = loadQueue();
+    if(!q.length) return Promise.resolve(true);
+    var batch = q.slice(0, 20);
+    return postRows(batch).then(function(ok){
+      if(!ok) return false;
+      var sent = {};
+      batch.forEach(function(r){ sent[r.id] = 1; });
+      saveQueue(loadQueue().filter(function(r){ return !sent[r.id]; }));
+      return true;
+    });
+  }
+
+  function bridgeAppend(rows){
+    if(!rows || !rows.length) return Promise.resolve(false);
+    if(!bridgeOn()){ setBridgeState(false); return Promise.resolve(false); }
+    saveQueue(loadQueue().concat(rows));
+    return flushQueue().then(function(ok){
+      setBridgeState(ok);
+      return ok;
+    });
   }
 
   function bridgeList(){
@@ -648,9 +710,12 @@
   }
 
   function poll(){
-    if(!bridgeOn() || conversation.length === 0) return Promise.resolve();
-    return bridgeList().then(function(json){
-      if(!json || !json.ok) return;
+    if(!bridgeOn()) return Promise.resolve();
+    return flushQueue().then(function(){
+      return bridgeList();
+    }).then(function(json){
+      if(!json || !json.ok){ setBridgeState(false); return; }
+      setBridgeState(true);
       if(mergeInstinct(json.rows)){
         saveHistory();
         render();
@@ -809,9 +874,13 @@
   document.getElementById("exportBtn").addEventListener("click", exportConversation);
 
   bridgeUrlEl.addEventListener("input", function(){
-    settings.bridgeUrl = bridgeUrlEl.value.trim();
+    settings.bridgeUrl = bridgeUrlEl.value;
     saveSettings();
     bridgeDot.className = "dot" + (bridgeOn() ? " on" : "");
+    bridgeStatus.textContent = bridgeBad()
+      ? "الرابط مش بالشكل الصح: لازم يبدأ بـ https://script.google.com/macros/s/ وينتهي بـ /exec، من غير أي حاجة زيادة."
+      : (bridgeOn() ? "الرابط محفوظ. اضغط «اختبار الاتصال» يتأكد." : "بدون الرابط، انستنكت مش هيظهر في الغرفة.");
+    setBridgeState(null);
   });
 
   document.getElementById("bridgeClear").addEventListener("click", function(){
@@ -824,14 +893,17 @@
   });
 
   document.getElementById("bridgeTest").addEventListener("click", function(){
+    if(bridgeBad()){ bridgeStatus.textContent = "الرابط مش بالشكل الصح: لازم يبدأ بـ https://script.google.com/macros/s/ وينتهي بـ /exec."; return; }
     if(!bridgeOn()){ bridgeStatus.textContent = "الصق رابط الجسر الأول."; return; }
     bridgeStatus.textContent = "بجرّب الاتصال…";
     bridgeList().then(function(json){
       if(json && json.ok){
         var n = (json.rows || []).length;
         bridgeStatus.textContent = "الاتصال شغّال ✅ — الجسر رجّع " + n + " سطر من الشيت.";
+        setBridgeState(true);
       }else{
-        bridgeStatus.textContent = "الاتصال ما نجحش. تأكد إن الرابط منشور لمن لديه الرابط (Anyone) وإنه ينتهي بـ /exec.";
+        bridgeStatus.textContent = "الاتصال ما نجحش. تأكد إن الرابط منسوخ كامل، وإن النشر Anyone، وإنه ينتهي بـ /exec.";
+        setBridgeState(false);
       }
     });
   });
@@ -842,6 +914,10 @@
 
   render();
   startPolling();
+  setBridgeState(null);
+  if(bridgeOn() && loadQueue().length){
+    flushQueue().then(function(ok){ setBridgeState(ok); });
+  }
   if(conversation.length) poll();
   if(activeProviders().length === 0 && !bridgeOn()){
     setTimeout(function(){
